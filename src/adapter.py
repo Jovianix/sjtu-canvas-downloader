@@ -1,5 +1,5 @@
 from typing import Any
-from urllib.parse import parse_qs, quote, urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -16,9 +16,14 @@ from .models import (
     VodVideo,
 )
 
-_CDVI_CHANNELS: dict[int, ChannelName] = {
-    0: "classroom",
-    1: "screen",
+_VIEW_NUM_CHANNELS: dict[int, ChannelName] = {
+    1: "classroom",
+    5: "screen",
+}
+_FALLBACK_VIEW_CHANNELS: dict[int, ChannelName] = {
+    7: "classroom",
+    2: "classroom",
+    6: "screen",
 }
 
 
@@ -73,12 +78,13 @@ def _ensure_video_api_success(
     data: dict[str, Any],
     endpoint: str,
 ) -> dict[str, Any]:
-    if str(data.get("code")) != "0":
-        message = data.get("message") or "Unknown error"
-        raise RuntimeError(
-            f"{endpoint} failed: code={data.get('code')}, message={message}"
-        )
-    return data
+    status = data.get("status")
+    if status == 200 or str(data.get("code")) == "0":
+        return data
+    message = data.get("message") or "Unknown error"
+    raise RuntimeError(
+        f"{endpoint} failed: status={status}, code={data.get('code')}, message={message}"
+    )
 
 
 class CanvasSession:
@@ -151,74 +157,102 @@ class CanvasSession:
                 "Missing Location header in LTI authorize response"
             )
 
-        # tokenId lives in the fragment query, not the standard URL query.
+        # jwt_token lives in the fragment query, not the standard URL query.
         parts = urlsplit(location)
         fragment = parts.fragment.lstrip("#")
         query = fragment.split("?", 1)[1] if "?" in fragment else parts.query
-        token_id = parse_qs(query).get("tokenId", [None])[0]
-        if not token_id:
-            raise RuntimeError("tokenId not found in Location")
+        jwt_token = parse_qs(query).get("jwt_token", [None])[0]
+        if not jwt_token:
+            raise RuntimeError("jwt_token not found in Location")
 
         res = self.web.get(
-            urljoin(VIDEO_BASE, "lti3/getAccessTokenByTokenId"),
-            params={"tokenId": token_id},
+            urljoin(VIDEO_BASE, "lms/launch-context"),
+            headers={"jwt-token": jwt_token},
             timeout=REQUEST_TIMEOUT,
         )
         res.raise_for_status()
         data = _ensure_video_api_success(
             res.json(),
-            "lti3/getAccessTokenByTokenId",
+            "lms/launch-context",
         )
-        return data["data"]["token"], data["data"]["params"]["courId"]
+        payload_data = data.get("data") or {}
+        tecl_id = (
+            (payload_data.get("canvasRecord") or {}).get("teachingClassId")
+            or (payload_data.get("course") or {}).get("teachingClassId")
+        )
+        if tecl_id is None:
+            raise RuntimeError(
+                "teachingClassId not found in launch-context (course may have no classroom videos)"
+            )
+        return jwt_token, str(tecl_id)
 
 
 def list_vod_videos(token: str, cour_id: str) -> list[VodVideo]:
-    """Return the video sessions attached to a v.sjtu course."""
-    endpoint = "directOnDemandPlay/findVodVideoList"
-    res = requests.post(
-        urljoin(VIDEO_BASE, endpoint),
-        json={"canvasCourseId": quote(cour_id, safe="")},
-        headers={"token": token},
-        timeout=REQUEST_TIMEOUT,
-    )
-    res.raise_for_status()
-    data = _ensure_video_api_success(res.json(), endpoint)
-    if not data.get("data"):
-        return []
-    return [
-        VodVideo(
-            id=int(r.get("courId")),
-            name=str(r.get("videoName") or ""),
-            dt_start=str(r.get("courseBeginTime") or ""),
-            dt_end=str(r.get("courseEndTime") or ""),
-            video_id=str(r.get("videoId")),
+    """Return the video sessions attached to a v.sjtu teaching class."""
+    endpoint = "v1/subject_vod_list_new"
+    videos: list[VodVideo] = []
+    page_index = 1
+    while True:
+        res = requests.get(
+            urljoin(VIDEO_BASE, endpoint),
+            params={
+                "page.pageIndex": page_index,
+                "page.pageSize": 100,
+                "teclIds": cour_id,
+                "page.orders[0].asc": "true",
+                "page.orders[0].field": "courBeginTime",
+            },
+            headers={"jwt-token": token},
+            timeout=REQUEST_TIMEOUT,
         )
-        for r in data["data"].get("records", [])
-    ]
+        res.raise_for_status()
+        data = _ensure_video_api_success(res.json(), endpoint).get("data") or {}
+        records = data.get("records") or []
+        for r in records:
+            vid = r.get("id")
+            if vid is None:
+                continue
+            videos.append(
+                VodVideo(
+                    id=int(vid),
+                    name=str(r.get("courName") or r.get("subjName") or ""),
+                    dt_start=str(r.get("courBeginTime") or ""),
+                    dt_end=str(r.get("courEndTime") or ""),
+                    video_id=str(vid),
+                )
+            )
+        page_count = int(data.get("pageCount") or 1)
+        if page_index >= page_count or not records:
+            break
+        page_index += 1
+    return videos
 
 
 def get_vod_video_urls(token: str, video_id: str) -> dict[ChannelName, str]:
     """Return downloadable URLs keyed by channel name."""
-    res = requests.post(
-        urljoin(VIDEO_BASE, "directOnDemandPlay/getVodVideoInfos"),
-        files={
-            "playTypeHls": (None, "true"),
-            "isAudit": (None, "true"),
-            "id": (None, video_id),
-        },
-        headers={"token": token},
+    endpoint = "v1/course_vod_urls_new"
+    res = requests.get(
+        urljoin(VIDEO_BASE, endpoint),
+        params={"courseId": video_id},
+        headers={"jwt-token": token},
         timeout=REQUEST_TIMEOUT,
     )
     res.raise_for_status()
-    data = _ensure_video_api_success(
-        res.json(),
-        "directOnDemandPlay/getVodVideoInfos",
-    ).get("data", {})
-    urls = {}
-    for item in data.get("videoPlayResponseVoList", []):
-        channel = _CDVI_CHANNELS.get(int(item.get("cdviChannelNum", -1)))
-        if channel is not None:
-            urls[channel] = item.get("rtmpUrlHdv", "")
+    data = _ensure_video_api_success(res.json(), endpoint).get("data") or {}
+    urls: dict[ChannelName, str] = {}
+    views = data.get("courseVodViewList") or []
+    for item in views:
+        view_num = int(item.get("viewNum") or -1)
+        channel = _VIEW_NUM_CHANNELS.get(view_num)
+        url = str(item.get("url") or "")
+        if channel is not None and url:
+            urls[channel] = url
+    for item in views:
+        view_num = int(item.get("viewNum") or -1)
+        channel = _FALLBACK_VIEW_CHANNELS.get(view_num)
+        url = str(item.get("url") or "")
+        if channel is not None and channel not in urls and url:
+            urls[channel] = url
     return urls
 
 
@@ -228,17 +262,15 @@ def get_transcripts(
     lang: str = "res",
 ) -> list[Transcript]:
     """Return transcript segments for one video session."""
+    endpoint = "v1/course/ai/translate/detail"
     res = requests.post(
-        urljoin(VIDEO_BASE, "transfer/translate/detail"),
-        json={"courseId": course_id, "platform": 1},
-        headers={"token": token},
+        urljoin(VIDEO_BASE, endpoint),
+        json={"courseId": course_id, "useOriginal": True},
+        headers={"jwt-token": token},
         timeout=REQUEST_TIMEOUT,
     )
     res.raise_for_status()
-    data = _ensure_video_api_success(
-        res.json(),
-        "transfer/translate/detail",
-    ).get("data", {})
+    data = _ensure_video_api_success(res.json(), endpoint).get("data") or {}
     if not data:
         return []
     return [
@@ -247,5 +279,5 @@ def get_transcripts(
             "dt_end": item.get("ed"),
             "content": item.get(lang),
         }
-        for item in data.get("originalList", [])
+        for item in data.get("originalList") or []
     ]

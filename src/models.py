@@ -18,7 +18,7 @@ load_dotenv(ENV_FILE)
 CANVAS_API_KEY = os.getenv("CANVAS_API_KEY", "")
 
 CANVAS_BASE = "https://oc.sjtu.edu.cn"
-VIDEO_BASE = "https://v.sjtu.edu.cn/jy-application-canvas-sjtu/"
+VIDEO_BASE = "https://v.sjtu.edu.cn/jy-application-resourcemanage/"
 TOOL_ID = 8329
 REQUEST_TIMEOUT = 30
 
